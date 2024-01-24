@@ -130,6 +130,7 @@ struct FourCCPrinter {
 #if CAN_ENUMERATE
 struct DeviceEntry {
     AudioDeviceID mId;
+    std::string mUID;
     std::string mName;
 };
 
@@ -213,6 +214,28 @@ std::string GetDeviceName(AudioDeviceID devId)
     return devname;
 }
 
+std::string GetDeviceUID(AudioDeviceID devId)
+{
+    std::string devuid;
+    CFStringRef uidRef;
+
+    OSStatus err{GetDevProperty(devId, kAudioDevicePropertyDeviceUID, false, 0,
+        sizeof(uidRef), &uidRef)};
+    if(err == noErr)
+    {
+        const CFIndex propSize{CFStringGetMaximumSizeForEncoding(CFStringGetLength(uidRef),
+            kCFStringEncodingUTF8)};
+        devuid.resize(gsl::narrow_cast<std::size_t>(propSize)+1, '\0');
+
+        CFStringGetCString(uidRef, &devuid[0], propSize+1, kCFStringEncodingUTF8);
+        CFRelease(uidRef);
+    }
+
+    while(!devuid.empty() && !devuid.back())
+        devuid.pop_back();
+    return devuid;
+}
+
 auto GetDeviceChannelCount(AudioDeviceID devId, bool isCapture) -> UInt32
 {
     auto propSize = UInt32{};
@@ -270,7 +293,7 @@ void EnumerateDevices(std::vector<DeviceEntry> &list, bool isCapture)
 
     if(defaultId != kAudioDeviceUnknown)
     {
-        newdevs.emplace_back(DeviceEntry{defaultId, GetDeviceName(defaultId)});
+        newdevs.emplace_back(DeviceEntry{defaultId, GetDeviceUID(defaultId), GetDeviceName(defaultId)});
         const auto &entry = newdevs.back();
         TRACE("Got device: {} = ID {}", entry.mName, entry.mId);
     }
@@ -285,7 +308,7 @@ void EnumerateDevices(std::vector<DeviceEntry> &list, bool isCapture)
         auto numChannels = GetDeviceChannelCount(devId, isCapture);
         if(numChannels > 0)
         {
-            newdevs.emplace_back(DeviceEntry{devId, GetDeviceName(devId)});
+            newdevs.emplace_back(DeviceEntry{devId, GetDeviceUID(devId), GetDeviceName(devId)});
             const auto &entry = newdevs.back();
             TRACE("Got device: {} = ID {}", entry.mName, entry.mId);
         }
@@ -417,7 +440,9 @@ void CoreAudioPlayback::open(std::string_view name)
         if(PlaybackList.empty())
             EnumerateDevices(PlaybackList, false);
 
-        auto devmatch = std::ranges::find(PlaybackList, name, &DeviceEntry::mName);
+        auto devmatch = std::ranges::find_if(PlaybackList,
+            [name](const DeviceEntry &entry) -> bool
+            { return entry.mName == name || entry.mUID == name; });
         if(devmatch == PlaybackList.end())
             throw al::backend_exception{al::backend_error::NoDevice,
                 "Device name \"{}\" not found", name};
@@ -757,7 +782,9 @@ void CoreAudioCapture::open(std::string_view name)
         if(CaptureList.empty())
             EnumerateDevices(CaptureList, true);
 
-        auto devmatch = std::ranges::find(CaptureList, name, &DeviceEntry::mName);
+        auto devmatch = std::ranges::find_if(CaptureList,
+            [name](const DeviceEntry &entry) -> bool
+            { return entry.mName == name || entry.mUID == name; });
         if(devmatch == CaptureList.end())
             throw al::backend_exception{al::backend_error::NoDevice,
                 "Device name \"{}\" not found", name};
