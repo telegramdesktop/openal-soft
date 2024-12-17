@@ -437,8 +437,7 @@ void CoreAudioPlayback::open(std::string_view name)
             &audioDevice);
     else
     {
-        if(PlaybackList.empty())
-            EnumerateDevices(PlaybackList, false);
+        EnumerateDevices(PlaybackList, false);
 
         auto devmatch = std::ranges::find_if(PlaybackList,
             [name](const DeviceEntry &entry) -> bool
@@ -779,8 +778,7 @@ void CoreAudioCapture::open(std::string_view name)
             &audioDevice);
     else
     {
-        if(CaptureList.empty())
-            EnumerateDevices(CaptureList, true);
+        EnumerateDevices(CaptureList, true);
 
         auto devmatch = std::ranges::find_if(CaptureList,
             [name](const DeviceEntry &entry) -> bool
