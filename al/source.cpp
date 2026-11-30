@@ -174,6 +174,9 @@ enum class SourceProp : ALenum {
     StereoMode = AL_STEREO_MODE_SOFT,
     SuperStereoWidth = AL_SUPER_STEREO_WIDTH_SOFT,
 
+    /* ALC_SOFT_device_clock_exact */
+    SampleOffsetClockExactSOFT = AL_SAMPLE_OFFSET_CLOCK_EXACT_SOFT,
+
     /* AL_SOFT_buffer_sub_data */
     ByteRWOffsetsSOFT = AL_BYTE_RW_OFFSETS_SOFT,
     SampleRWOffsetsSOFT = AL_SAMPLE_RW_OFFSETS_SOFT,
@@ -1178,6 +1181,7 @@ constexpr auto IntValsByProp(ALenum const prop) -> ALuint
 
     case SourceProp::SampleOffsetLatencySOFT:
     case SourceProp::SampleOffsetClockSOFT:
+    case SourceProp::SampleOffsetClockExactSOFT:
     case SourceProp::StereoAngles:
         break; /* i64 only */
     case SourceProp::SecOffsetLatencySOFT:
@@ -1251,6 +1255,7 @@ constexpr auto Int64ValsByProp(ALenum const prop) -> ALuint
         return 2;
 
     case SourceProp::AuxSendFilter:
+    case SourceProp::SampleOffsetClockExactSOFT:
         return 3;
 
     case SourceProp::Position:
@@ -1341,6 +1346,7 @@ constexpr auto FloatValsByProp(ALenum const prop) -> ALuint
         break; /* i/i64 only */
     case SourceProp::SampleOffsetLatencySOFT:
     case SourceProp::SampleOffsetClockSOFT:
+    case SourceProp::SampleOffsetClockExactSOFT:
         break; /* i64 only */
     }
     return 0;
@@ -1415,6 +1421,7 @@ constexpr auto DoubleValsByProp(ALenum const prop) -> ALuint
         break; /* i/i64 only */
     case SourceProp::SampleOffsetLatencySOFT:
     case SourceProp::SampleOffsetClockSOFT:
+    case SourceProp::SampleOffsetClockExactSOFT:
         break; /* i64 only */
     }
     return 0;
@@ -1536,6 +1543,7 @@ void SetProperty(const gsl::not_null<al::Source*> Source,
     case SourceProp::SampleOffsetLatencySOFT:
     case SourceProp::SecOffsetLatencySOFT:
     case SourceProp::SampleOffsetClockSOFT:
+    case SourceProp::SampleOffsetClockExactSOFT:
     case SourceProp::SecOffsetClockSOFT:
         /* Query only */
         Context->throw_error(AL_INVALID_OPERATION, "Setting read-only source property {:#04x}",
@@ -2281,6 +2289,26 @@ void GetProperty(const gsl::not_null<al::Source*> Source,
             auto srcclock = nanoseconds{};
             values[0] = GetSourceSampleOffset(Source, Context, &srcclock).c_val;
             values[1] = srcclock.count();
+            return;
+        }
+        break;
+
+    case SourceProp::SampleOffsetClockExactSOFT:
+        if constexpr(std::is_same_v<T, ALint64SOFT>)
+        {
+            CheckSize(3);
+            /* Get the source offset with the clock time first. Then get the
+             * clock time with the exact device time. Order is important.
+             */
+            auto srcclock = nanoseconds{};
+            values[0] = GetSourceSampleOffset(Source, Context, &srcclock).c_val;
+            const auto clocktime = std::invoke([device]() -> ClockLatency
+            {
+                auto statelock = std::lock_guard{device->StateLock};
+                return GetClockLatency(device, device->Backend.get());
+            });
+            values[1] = clocktime.ClockTime.count();
+            values[2] = clocktime.ExactDeviceTime.count();
             return;
         }
         break;

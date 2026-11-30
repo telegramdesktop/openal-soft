@@ -2536,7 +2536,7 @@ try {
         return;
     }
     const auto valuespan = std::views::counted(values, size);
-    if(!dev || dev->Type == DeviceType::Capture)
+    if(!dev || (dev->Type == DeviceType::Capture && pname != ALC_DEVICE_LATENCY_SOFT))
     {
         auto ivals = std::vector<int>(valuespan.size());
         if(const auto got = GetIntegerv(dev.get(), pname, ivals))

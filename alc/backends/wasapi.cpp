@@ -49,6 +49,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -1167,6 +1168,7 @@ struct WasapiPlayback final : BackendBase {
     struct PlainDevice {
         ComPtr<IAudioClient> mClient{nullptr};
         ComPtr<IAudioRenderClient> mRender{nullptr};
+        ComPtr<IAudioClock> mClock{nullptr};
     };
     struct SpatialDevice {
         ComPtr<ISpatialAudioClient> mClient{nullptr};
@@ -1232,6 +1234,7 @@ struct WasapiPlayback final : BackendBase {
     std::atomic<UINT32> mPadding{0u};
 
     std::mutex mMutex;
+    ComPtr<IAudioClock> mClock{nullptr};
     std::atomic<bool> mKillNow{true};
 };
 
@@ -1278,6 +1281,10 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(PlainDevice const &audio)
 
     auto prefilling = true;
     mBufferFilled = 0;
+    {
+        auto dlock = std::lock_guard{mMutex};
+        mClock = audio.mClock;
+    }
     while(!mKillNow.load(std::memory_order_relaxed))
     {
         /* For exclusive mode, assume buffer_len sample frames are writable.
@@ -1366,6 +1373,10 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(PlainDevice const &audio)
 
         if(auto const res = WaitForSingleObjectEx(mNotifyEvent, 2000, FALSE); res != WAIT_OBJECT_0)
             ERR("WaitForSingleObjectEx error: {:#x}", res);
+    }
+    {
+        auto dlock = std::lock_guard{mMutex};
+        mClock = nullptr;
     }
     mPadding.store(0u, std::memory_order_release);
     if(auto const hr = audio.mClient->Stop(); FAILED(hr))
@@ -2276,6 +2287,13 @@ auto WasapiPlayback::resetProxy(DeviceHelper &helper, DeviceHandle &mmdev,
         return hr;
     }
 
+    hr = audio.mClient->GetService(__uuidof(IAudioClock), al::out_ptr(audio.mClock));
+    if(FAILED(hr))
+    {
+        ERR("Failed to get IAudioClock: {:#x}", as_unsigned(hr));
+        return hr;
+    }
+
     mOutBufferSize = buffer_len;
     if(sharemode == AUDCLNT_SHAREMODE_EXCLUSIVE)
     {
@@ -2350,6 +2368,15 @@ ClockLatency WasapiPlayback::getClockLatency()
 {
     auto dlock = std::lock_guard{mMutex};
     auto ret = ClockLatency{};
+    if(mClock)
+    {
+        auto pos = UINT64{};
+        auto freq = UINT64{};
+        if(SUCCEEDED(mClock->GetPosition(&pos, nullptr))
+            && SUCCEEDED(mClock->GetFrequency(&freq)) && freq > 0)
+            ret.ExactDeviceTime = nanoseconds{static_cast<std::int64_t>(
+                std::round(static_cast<double>(pos) / static_cast<double>(freq) * 1e9))};
+    }
     ret.ClockTime = mDevice->getClockTime();
     ret.Latency  = seconds{mPadding.load(std::memory_order_relaxed)};
     ret.Latency /= mFormat.Format.nSamplesPerSec;
@@ -2369,7 +2396,8 @@ struct WasapiCapture final : BackendBase {
     { }
     ~WasapiCapture() override;
 
-    void recordProc(IAudioClient *client, IAudioCaptureClient *capture) const;
+    void recordProc(IAudioClient *client, IAudioCaptureClient *capture);
+    void updateLatency(DWORD flags, UINT64 counter);
 
     void proc_thread(const std::string &name);
 
@@ -2383,6 +2411,8 @@ struct WasapiCapture final : BackendBase {
     void stop() override;
     void captureSamples(std::span<std::byte> outbuffer) override;
     auto availableSamples() -> std::size_t override;
+
+    ClockLatency getClockLatency() override;
 
 
     std::thread mProcThread;
@@ -2412,6 +2442,10 @@ struct WasapiCapture final : BackendBase {
     RingBufferPtr<std::byte> mRing;
 
     std::atomic<bool> mKillNow{true};
+
+    std::atomic<int> mLatency100ns{0};
+    std::size_t mReadsCount{0};
+    double mQueryPerformanceMultiplier{0.};
 };
 
 WasapiCapture::~WasapiCapture()
@@ -2433,8 +2467,39 @@ WasapiCapture::~WasapiCapture()
 }
 
 
+void WasapiCapture::updateLatency(DWORD const flags, UINT64 const counter)
+{
+    const auto counterDelta = std::invoke([&]
+    {
+        if((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+            || (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
+            || !(mReadsCount++ % 100))
+            return 0.;
+
+        auto counterValue = LARGE_INTEGER{};
+        QueryPerformanceCounter(&counterValue);
+        const auto wasCounter = static_cast<double>(counter);
+        const auto nowCounter = (mQueryPerformanceMultiplier > 0.)
+            ? (mQueryPerformanceMultiplier * static_cast<double>(counterValue.QuadPart))
+            : 0.;
+        const auto result = nowCounter - wasCounter;
+        constexpr auto kBadDelayMs = 200.;
+        if(result < 0. || result > 10'000. * kBadDelayMs)
+        {
+            WARN("Bad WASAPI latency {}", result);
+            return 0.;
+        }
+        return result;
+    });
+    const auto queued = static_cast<double>(mRing->readSpace());
+
+    const auto deviceFrequencyMultiplier = 10'000'000. / mDevice->mSampleRate;
+    const auto fullDelay = counterDelta + (queued * deviceFrequencyMultiplier);
+    mLatency100ns.store(static_cast<int>(std::round(fullDelay)), std::memory_order_relaxed);
+}
+
 FORCE_ALIGN
-void WasapiCapture::recordProc(IAudioClient *client, IAudioCaptureClient *capture) const
+void WasapiCapture::recordProc(IAudioClient *client, IAudioCaptureClient *capture)
 {
     ResetEvent(mNotifyEvent);
     if(const auto hr = client->Start(); FAILED(hr))
@@ -2456,12 +2521,16 @@ void WasapiCapture::recordProc(IAudioClient *client, IAudioCaptureClient *captur
             auto numsamples = UINT32{};
             auto flags = DWORD{};
             auto *rdata = LPBYTE{};
+            auto position = UINT64{};
+            auto counter = UINT64{};
 
-            hr = capture->GetBuffer(&rdata, &numsamples, &flags, nullptr, nullptr);
+            hr = capture->GetBuffer(&rdata, &numsamples, &flags, &position, &counter);
             if(FAILED(hr))
                 ERR("Failed to get capture buffer: {:#x}", as_unsigned(hr));
             else
             {
+                updateLatency(flags, counter);
+
                 if(mChannelConv.is_active())
                 {
                     samples.resize(numsamples*2_uz);
@@ -2640,6 +2709,11 @@ void WasapiCapture::open(std::string_view name)
         throw al::backend_exception{al::backend_error::DeviceError,
             "Failed to create notify events"};
     }
+
+    auto counterFrequency = LARGE_INTEGER{};
+    QueryPerformanceFrequency(&counterFrequency);
+    if(counterFrequency.QuadPart)
+        mQueryPerformanceMultiplier = 10'000'000. / static_cast<double>(counterFrequency.QuadPart);
 
     mProcThread = std::thread{&WasapiCapture::proc_thread, this, std::string{name}};
 
@@ -3019,6 +3093,13 @@ void WasapiCapture::captureSamples(std::span<std::byte> const outbuffer)
 
 auto WasapiCapture::availableSamples() -> std::size_t
 { return mRing->readSpace(); }
+
+ClockLatency WasapiCapture::getClockLatency()
+{
+    auto ret = BackendBase::getClockLatency();
+    ret.Latency = nanoseconds{100LL * mLatency100ns.load(std::memory_order_relaxed)};
+    return ret;
+}
 
 } // namespace
 
