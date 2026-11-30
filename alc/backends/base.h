@@ -20,7 +20,7 @@
 struct ClockLatency {
     std::chrono::nanoseconds ClockTime;
     std::chrono::nanoseconds Latency;
-    std::chrono::nanoseconds ExactDeviceTime;
+    std::chrono::nanoseconds ExactDeviceTime{-1};
 };
 
 struct BackendBase {
@@ -69,7 +69,7 @@ inline auto GetClockLatency(DeviceBase const *const device, BackendBase *const b
 {
     auto ret = backend->getClockLatency();
     ret.Latency += device->FixedLatency;
-    if(ret.ExactDeviceTime.count() == 0)
+    if(ret.ExactDeviceTime.count() < 0)
         ret.ExactDeviceTime = ret.ClockTime;
     return ret;
 }

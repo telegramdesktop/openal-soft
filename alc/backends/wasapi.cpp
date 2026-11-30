@@ -1280,11 +1280,16 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(PlainDevice const &audio)
 #endif
 
     auto prefilling = true;
-    mBufferFilled = 0;
     {
         auto dlock = std::lock_guard{mMutex};
+        mBufferFilled = 0;
         mClock = audio.mClock;
     }
+    auto const clockGuard = gsl::finally([this]
+    {
+        auto dlock = std::lock_guard{mMutex};
+        mClock = nullptr;
+    });
     while(!mKillNow.load(std::memory_order_relaxed))
     {
         /* For exclusive mode, assume buffer_len sample frames are writable.
@@ -1373,10 +1378,6 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(PlainDevice const &audio)
 
         if(auto const res = WaitForSingleObjectEx(mNotifyEvent, 2000, FALSE); res != WAIT_OBJECT_0)
             ERR("WaitForSingleObjectEx error: {:#x}", res);
-    }
-    {
-        auto dlock = std::lock_guard{mMutex};
-        mClock = nullptr;
     }
     mPadding.store(0u, std::memory_order_release);
     if(auto const hr = audio.mClient->Stop(); FAILED(hr))
@@ -2444,7 +2445,6 @@ struct WasapiCapture final : BackendBase {
     std::atomic<bool> mKillNow{true};
 
     std::atomic<int> mLatency100ns{0};
-    std::size_t mReadsCount{0};
     double mQueryPerformanceMultiplier{0.};
 };
 
@@ -2472,8 +2472,7 @@ void WasapiCapture::updateLatency(DWORD const flags, UINT64 const counter)
     const auto counterDelta = std::invoke([&]
     {
         if((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
-            || (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
-            || !(mReadsCount++ % 100))
+            || (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))
             return 0.;
 
         auto counterValue = LARGE_INTEGER{};
