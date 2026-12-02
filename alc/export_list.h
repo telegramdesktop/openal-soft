@@ -855,7 +855,9 @@ inline constexpr auto alcEnumerations = std::to_array({
     DECL(AL_SAMPLE_OFFSET_CLOCK_SOFT),
     DECL(AL_SEC_OFFSET_CLOCK_SOFT),
 
+#if HAVE_WASAPI
     DECL(AL_SAMPLE_OFFSET_CLOCK_EXACT_SOFT),
+#endif
 
     DECL(ALC_OUTPUT_MODE_SOFT),
     DECL(ALC_ANY_SOFT),
