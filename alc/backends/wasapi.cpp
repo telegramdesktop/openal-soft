@@ -2441,6 +2441,7 @@ struct WasapiCapture final : BackendBase {
     ChannelConverter mChannelConv{};
     SampleConverterPtr mSampleConv;
     RingBufferPtr<std::byte> mRing;
+    std::vector<BYTE> mSilence;
 
     std::atomic<bool> mKillNow{true};
 
@@ -2529,6 +2530,12 @@ void WasapiCapture::recordProc(IAudioClient *client, IAudioCaptureClient *captur
             else
             {
                 updateLatency(flags, counter);
+
+                /* The data of a silent packet is to be ignored and treated as
+                 * silence.
+                 */
+                if((flags & AUDCLNT_BUFFERFLAGS_SILENT))
+                    rdata = mSilence.data();
 
                 if(mChannelConv.is_active())
                 {
@@ -2971,6 +2978,7 @@ auto WasapiCapture::resetProxy(DeviceHelper &helper, DeviceHandle &mmdev,
         ERR("Unhandled format sub-type: {}", GuidPrinter{InputType.SubFormat}.str());
         return E_FAIL;
     }
+    const auto silence = (srcType == DevFmtUByte) ? BYTE{0x80} : BYTE{0};
 
     if(mDevice->FmtChans == DevFmtMono && InputType.Format.nChannels != 1)
     {
@@ -3048,6 +3056,11 @@ auto WasapiCapture::resetProxy(DeviceHelper &helper, DeviceHandle &mmdev,
     mDevice->mBufferSize = buffer_len;
 
     mRing = RingBuffer<std::byte>::Create(buffer_len, mDevice->frameSizeFromFmt(), false);
+
+    /* Silence in the input format for silent packets, which never hold more
+     * than the endpoint buffer.
+     */
+    mSilence.assign(std::size_t{buffer_len} * InputType.Format.nBlockAlign, silence);
 
     hr = client->SetEventHandle(mNotifyEvent);
     if(FAILED(hr))
