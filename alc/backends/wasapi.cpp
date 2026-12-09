@@ -2509,8 +2509,31 @@ void WasapiCapture::recordProc(IAudioClient *client, IAudioCaptureClient *captur
         return;
     }
 
-    auto samples = std::vector<float>{};
+    /* Drop what the endpoint already holds, so the capture only gets samples
+     * recorded after the start.
+     */
+    auto flushed = HRESULT{S_OK};
     while(!mKillNow.load(std::memory_order_relaxed))
+    {
+        auto numsamples = UINT32{};
+        auto flags = DWORD{};
+        auto *rdata = LPBYTE{};
+        flushed = capture->GetBuffer(&rdata, &numsamples, &flags, nullptr, nullptr);
+        if(flushed == AUDCLNT_S_BUFFER_EMPTY)
+            break;
+        if(SUCCEEDED(flushed))
+            flushed = capture->ReleaseBuffer(numsamples);
+        if(FAILED(flushed))
+        {
+            ERR("Failed to flush capture buffer: {:#x}", as_unsigned(flushed));
+            mDevice->handleDisconnect("Failed to flush capture buffer: {:#x}",
+                as_unsigned(flushed));
+            break;
+        }
+    }
+
+    auto samples = std::vector<float>{};
+    while(SUCCEEDED(flushed) && !mKillNow.load(std::memory_order_relaxed))
     {
         auto avail = UINT32{};
         auto hr = capture->GetNextPacketSize(&avail);
